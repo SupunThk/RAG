@@ -12,8 +12,11 @@ dependencies = [
     "langchain-community>=0.4.2",
     "langchain-core>=1.8.4",
     "langchain-google-genai>=4.5.2",
+    "langchain-unstructured[local]>=1.0.1",
     "langgraph>=1.2.24",
     "python-dotenv>=1.2.4",
+    "unstructured-inference>=1.6.17",
+    "unstructured[local-inference,pdf]>=0.27.37",
 ]
 
 [project.scripts]
