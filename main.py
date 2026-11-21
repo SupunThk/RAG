@@ -11,7 +11,7 @@ print (f"langgraph : {version("langgraph")}")
 
 def main():
     llm = ChatGoogleGenerativeAI(
-        model = "gemini-3.8-flash",
+        model = os.getenv("CHAT_MODEL"),
         api_key = os.getenv("GEMINI_API_KEY"),
         temperature=1
     )
