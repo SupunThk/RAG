@@ -20,112 +20,138 @@ from chromadb.utils import embedding_functions
 import re
 
 
-embedding_model = GoogleGenerativeAIEmbeddings(model=os.getenv("EMBEDDING_MODEL"))
 
+class Rag():
+    def __init__(self):
+        self.dbPath = "./chroma_db"
+        self.embedding_model = GoogleGenerativeAIEmbeddings(model="gemini-embedding-001")
+        self.Client = chromadb.PersistentClient(path=self.dbPath)
 
-def create_kb():
-    splitter = RecursiveCharacterTextSplitter(
-    chunk_size=1000,
-    chunk_overlap=200,
-    separators=[
-        "\n* * *\n", "\n***\n", "\n\n\n", 
-        "\n\n",                            
-        "\n",                               
-        '."', '!"', '?"',                  
-        ". ", "! ", "? ",                  
-        "; ", ": ", ", ",                  
-        " ",                                
-        "",                                
-    ],
-    keep_separator="end",                   
-    add_start_index=True,
-)
-
-    epubLoader = UnstructuredEPubLoader(file_path = "./documents/nomansland.epub")
-    book = epubLoader.load()
-
-    text = book[0].page_content   
-
-    document = Document(page_content=text,metadata = {"source":"nomansland"})
-
-    chunks = splitter.split_documents([document])
-
-    collection_name = "nomansland"
-
-
-    vectorStore = Chroma.from_documents(
-        documents=chunks,
-        embedding=embedding_model,
-        persist_directory="./chroma_db",
-        collection_name=collection_name
+        self.prompt = ChatPromptTemplate.from_template(
+                """You are an expert on the book "{source}". Answer the reader's question
+                using ONLY the passages from the book given below.
+        
+                Rules:
+                - Use only facts from the passages. Do not use outside knowledge about this book.
+                - If the passages do not contain the answer, say: "I couldn't find that in the book passages I have."
+                - If passages disagree or the answer is uncertain, say so.
+                - Keep the answer clear and short (2-6 sentences) unless the question asks for detail.
+        
+                Passages from the book:
+                {context}
+        
+                Question: {question}
+        
+                Answer:"""
         )
 
-    return vectorStore
+        self.rag()
 
-def rag():
-    vs = create_kb()
-    vcRetriever = vs.as_retriever(search_type="similarity", search_kwargs={"k": 8})
+    def check_db(self,name):
 
-    data = vs.get(include=["documents", "metadatas"])
+        for col in self.Client.list_collections():
+            if col.name == name:
+                return True
 
-    docs = [
-    Document(page_content=t, metadata=m, id=i)
-    for i, t, m in zip(data["ids"], data["documents"], data["metadatas"])
-    ]
+        return False
 
-    def tokenize(text: str) -> list[str]:
-        return re.findall(r"\w+", text.lower())
-    
-    bm25Retriever = BM25Retriever.from_documents(documents=docs,k=8,preprocess_func=tokenize)
+    def get_chunks(self):
 
-    ensembleRetriever = EnsembleRetriever(retrievers=[vcRetriever,bm25Retriever],weights=[0.5,0.5])
+        splitter = RecursiveCharacterTextSplitter(
+                    chunk_size=1000,
+                    chunk_overlap=200,
+                    separators=[
+                        "\n* * *\n", "\n***\n", "\n\n\n", 
+                        "\n\n",                            
+                        "\n",                               
+                        '."', '!"', '?"',                  
+                        ". ", "! ", "? ",                  
+                        "; ", ": ", ", ",                  
+                        " ",                                
+                        "",                                
+                    ],
+                    keep_separator="end",                   
+                    add_start_index=True,
+                )
 
-    llm = ChatGoogleGenerativeAI(
-            model = os.getenv("CHAT_MODEL"),
-            api_key = os.getenv("GEMINI_API_KEY")
-        )
+        epubLoader = UnstructuredEPubLoader(file_path = "./documents/nomansland.epub")
+        book = epubLoader.load()
 
-    prompt = ChatPromptTemplate.from_template(
-        """You are an expert on the book "{source}". Answer the reader's question
-    using ONLY the passages from the book given below.
+        text = book[0].page_content
 
-    Rules:
-    - Use only facts from the passages. Do not use outside knowledge about this book.
-    - If the passages do not contain the answer, say: "I couldn't find that in the book passages I have."
-    - If passages disagree or the answer is uncertain, say so.
-    - Keep the answer clear and short (2-6 sentences) unless the question asks for detail.
+        document = Document(page_content=text,metadata = {"source":"nomansland"})
 
-    Passages from the book:
-    {context}
+        chunks = splitter.split_documents([document])
 
-    Question: {question}
+        return chunks
+        
 
-    Answer:"""
-    )
+    def create_kb(self):
 
-    def format_docs(docs):
-        return "\n\n".join(
-            f"[{d.metadata.get('source')}]\n{d.page_content}"
-            for d in docs
-        )
+        collection_name = "nomansland"
 
-    ragchain = ({"context":ensembleRetriever | format_docs ,"question":RunnablePassthrough(),"source": lambda _:"no mans land"}
-                | prompt
-                |llm
-                |StrOutputParser())
+        db = self.check_db(collection_name)
 
-    questions = [
-    "What is Clive Draycott's rank?",                  
-    "What strange object did they find near the crater?",      
-    "How many prisoners were taken according to the Intelligence Summary?", 
-    "What happens to the colonel in 'The Man-Trap'?",      
-    "Who wins the Battle of Waterloo in this book?",           
-    ]
+        vectorStore = Chroma(
+            embedding_function=self.embedding_model,
+            client=self.Client,
+            collection_name=collection_name
+            )
 
-    for q in questions:
-        print(f"question : {q}\nanswer : {ragchain.invoke(q)}\n")
+        if not(db):
+            chunks= self.get_chunks()
+            ids = [f"{collection_name}-{i}" for i in range(len(chunks))]
+            vectorStore.add_documents(chunks, ids=ids)
+
+        return vectorStore
+
+
+    def rag(self):
+        vs = self.create_kb()
+        vcRetriever = vs.as_retriever(search_type="similarity", search_kwargs={"k": 8})
+
+        data = vs.get(include=["documents", "metadatas"])
+
+        docs = [
+        Document(page_content=t, metadata=m, id=i)
+        for i, t, m in zip(data["ids"], data["documents"], data["metadatas"])
+        ]
+
+        def tokenize(text: str) -> list[str]:
+            return re.findall(r"\w+", text.lower())
+        
+        bm25Retriever = BM25Retriever.from_documents(documents=docs,k=8,preprocess_func=tokenize)
+
+        ensembleRetriever = EnsembleRetriever(retrievers=[vcRetriever,bm25Retriever],weights=[0.5,0.5])
+
+        llm = ChatGoogleGenerativeAI(
+                model = os.getenv("CHAT_MODEL"),
+                api_key = os.getenv("GEMINI_API_KEY")
+            )
+
+        def format_docs(docs):
+            return "\n\n".join(
+                f"[{d.metadata.get('source')}]\n{d.page_content}"
+                for d in docs
+            )
+
+        ragchain = ({"context":ensembleRetriever | format_docs ,"question":RunnablePassthrough(),"source": lambda _:"no mans land"}
+                    |self.prompt
+                    |llm
+                    |StrOutputParser())
+
+        questions = [
+        "What is Clive Draycott's rank?",                  
+        "What strange object did they find near the crater?",      
+        "How many prisoners were taken according to the Intelligence Summary?", 
+        "What happens to the colonel in 'The Man-Trap'?",      
+        "Who wins the Battle of Waterloo in this book?",           
+        ]
+
+        for q in questions:
+            print(f"question : {q}\nanswer : {ragchain.invoke(q)}\n")
     
 
 if __name__ == "__main__":
-    rag()
+    Rag()
 
