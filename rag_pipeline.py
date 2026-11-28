@@ -6,6 +6,8 @@ from langchain_google_genai import ChatGoogleGenerativeAI,GoogleGenerativeAIEmbe
 from langchain_chroma import Chroma
 import chromadb
 from langchain_community.document_loaders import (TextLoader,PyPDFLoader,UnstructuredPDFLoader,UnstructuredEPubLoader)
+from langchain_community.retrievers import BM25Retriever
+from langchain_classic.retrievers.ensemble import EnsembleRetriever
 from langchain_core.output_parsers import StrOutputParser
 from langchain.chat_models import init_chat_model
 from langchain_core.prompts import ChatPromptTemplate
@@ -15,12 +17,29 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import BaseModel,Field
 from typing import List
 from chromadb.utils import embedding_functions
+import re
+
 
 embedding_model = GoogleGenerativeAIEmbeddings(model=os.getenv("EMBEDDING_MODEL"))
 
 
 def create_kb():
-    splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+    splitter = RecursiveCharacterTextSplitter(
+    chunk_size=1000,
+    chunk_overlap=200,
+    separators=[
+        "\n* * *\n", "\n***\n", "\n\n\n", 
+        "\n\n",                            
+        "\n",                               
+        '."', '!"', '?"',                  
+        ". ", "! ", "? ",                  
+        "; ", ": ", ", ",                  
+        " ",                                
+        "",                                
+    ],
+    keep_separator="end",                   
+    add_start_index=True,
+)
 
     epubLoader = UnstructuredEPubLoader(file_path = "./documents/nomansland.epub")
     book = epubLoader.load()
@@ -45,7 +64,21 @@ def create_kb():
 
 def rag():
     vs = create_kb()
-    retriever = vs.as_retriever(search_type="similarity", search_kwargs={"k": 8})
+    vcRetriever = vs.as_retriever(search_type="similarity", search_kwargs={"k": 8})
+
+    data = vs.get(include=["documents", "metadatas"])
+
+    docs = [
+    Document(page_content=t, metadata=m, id=i)
+    for i, t, m in zip(data["ids"], data["documents"], data["metadatas"])
+    ]
+
+    def tokenize(text: str) -> list[str]:
+        return re.findall(r"\w+", text.lower())
+    
+    bm25Retriever = BM25Retriever.from_documents(documents=docs,k=8,preprocess_func=tokenize)
+
+    ensembleRetriever = EnsembleRetriever(retrievers=[vcRetriever,bm25Retriever],weights=[0.5,0.5])
 
     llm = ChatGoogleGenerativeAI(
             model = os.getenv("CHAT_MODEL"),
@@ -76,17 +109,21 @@ def rag():
             for d in docs
         )
 
-    ragchain = ({"context":retriever | format_docs ,"question":RunnablePassthrough(),"source": lambda _:"no mans land"}
+    ragchain = ({"context":ensembleRetriever | format_docs ,"question":RunnablePassthrough(),"source": lambda _:"no mans land"}
                 | prompt
                 |llm
                 |StrOutputParser())
 
-    questions = ["What is the Divisional General's nickname in 'A Day of Peace'?"]
+    questions = [
+    "What is Clive Draycott's rank?",                  
+    "What strange object did they find near the crater?",      
+    "How many prisoners were taken according to the Intelligence Summary?", 
+    "What happens to the colonel in 'The Man-Trap'?",      
+    "Who wins the Battle of Waterloo in this book?",           
+    ]
 
-    print(ragchain.invoke(questions))
-
-
-
+    for q in questions:
+        print(f"question : {q}\nanswer : {ragchain.invoke(q)}\n")
     
 
 if __name__ == "__main__":
