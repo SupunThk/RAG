@@ -15,18 +15,23 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_experimental.text_splitter import SemanticChunker
 from langsmith import traceable
 from qdrant_client.models import VectorParams, Distance
+from pathlib import Path
 
 
 import re
+
+BASE_DIR = Path(__file__).resolve().parent
+
 
 os.environ["LANGSMITH_TRACING"] = "true"
 
 @traceable(name="Rag")
 class Rag():
     def __init__(self):
-        self.dbPath = "./qdRant"
-        self.embedding_model = GoogleGenerativeAIEmbeddings(model=os.get("EMBEDDING_MODEL"))
-        self.Client = QdrantClient(path=self.dbPath)
+        self.dbPath   = BASE_DIR / "qdRant"
+        self.bookPath = BASE_DIR / "documents/nomansland.epub"
+        self.embedding_model = GoogleGenerativeAIEmbeddings(model=os.getenv("EMBEDDING_MODEL"))
+        self.Client = QdrantClient(path=str(self.dbPath))
 
         self.prompt = ChatPromptTemplate.from_template(
                 """You are an expert on the book "{source}". Answer the reader's question
@@ -46,10 +51,11 @@ class Rag():
         
                 Answer:"""
         )
-
+    
+    def run(self):
         self.rag()
 
-    def check_db(self,name):
+    def check_db(self,name ):
 
         for col in [c.name for c in self.Client.get_collections().collections]:
             if col == name:
@@ -84,7 +90,7 @@ class Rag():
             min_chunk_size=400,
         )
 
-        epubLoader = UnstructuredEPubLoader(file_path = "./documents/nomansland.epub")
+        epubLoader = UnstructuredEPubLoader(file_path = str(self.bookPath))
         book = epubLoader.load()
 
         text = book[0].page_content
@@ -112,7 +118,7 @@ class Rag():
             vectors_config=VectorParams(size=3072, distance=Distance.COSINE)
     )
 
-        vectorStore = QdrantVectorStore(
+        VectorStore = QdrantVectorStore(
             embedding=self.embedding_model,
             client=self.Client,
             collection_name=collection_name
@@ -122,9 +128,11 @@ class Rag():
         if self.Client.count(collection_name=collection_name, exact=True).count == 0:
             chunks= self.get_chunks()
             ids = [i for i in range(len(chunks))]
-            vectorStore.add_documents(chunks, ids=ids)
+            VectorStore.add_documents(chunks, ids=ids)
 
-        return vectorStore
+        
+
+        return VectorStore
 
 
     def get_all(self,client, collection_name):
@@ -184,26 +192,32 @@ class Rag():
                 for d in docs
             )
 
-        ragchain = ({"context":ensembleRetriever | format_docs ,"question":RunnablePassthrough(),"source": lambda _:"no mans land"}
+        self.ragchain = ({"context":ensembleRetriever | format_docs ,"question":RunnablePassthrough(),"source": lambda _:"no mans land"}
                     |self.prompt
                     |llm
                             )
 
-        questions = [
-        "What is Clive Draycott's rank?",                  
-        "What strange object did they find near the crater?",      
-        "How many prisoners were taken according to the Intelligence Summary?", 
-        "What happens to the colonel in 'The Man-Trap'?",      
-        "Who wins the Battle of Waterloo in this book?",          
-        ]
+        # questions = [
+        #  "What is Clive Draycott's rank?",           
+        # # "What strange object did they find near the crater?",      
+        # # "How many prisoners were taken according to the Intelligence Summary?", 
+        # # "What happens to the colonel in 'The Man-Trap'?",      
+        # # "Who wins the Battle of Waterloo in this book?",          
+        #  ]
 
-        for q in questions:
+        # for q in questions:
 
-            reply = ragchain.invoke(q)
+        #     reply = self.ragchain.invoke(q)
 
-            print(f"question : {q}\nanswer : {reply.content[0]["text"]}\nmetadata : {reply.usage_metadata}\n")
+        #     print(f"question : {q}\nanswer : {reply.content[0]["text"]}\nmetadata : {reply.usage_metadata}\n")
+
+    @traceable(name="fastapi_answers")
+    def get_answer(self,question):
+        answer = self.ragchain.invoke(question)
+        return answer.content
+
     
 
 if __name__ == "__main__":
-    Rag()
+    Rag().run()
 
