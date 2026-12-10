@@ -1,12 +1,19 @@
 from fastapi import FastAPI
+from contextlib import asynccontextmanager
 from .rag_pipeline import Rag
+from App.scheamas import createQuestion,questionResponse
+from .databaseConfig import session
 
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.rag = Rag()
+    app.state.rag.run()
+    yield
 
-rag = Rag()
-rag.run()
+app = FastAPI(lifespan=lifespan)
 
-@app.get("/get_answer/{question}")
-def get_answer(question:str):
-    return {"answer" : rag.get_answer(question)}
+
+@app.post("/get_answer/")
+def get_answer(question:createQuestion) -> questionResponse:
+    return questionResponse(question=question.question,answer=app.state.rag.get_answer(question.question))

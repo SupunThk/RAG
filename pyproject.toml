@@ -23,6 +23,7 @@ dependencies = [
     "langchain-unstructured[local]>=1.0.1",
     "langgraph>=1.2.24",
     "langsmith>=0.15.1",
+    "psycopg[binary]>=3.3.10",
     "pypandoc>=1.17",
     "python-dotenv>=1.2.4",
     "qdrant-client>=1.15.1",
