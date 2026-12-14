@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "asyncpg>=0.32.0",
     "beautifulsoup4>=4.15.0",
     "chromadb>=1.5.9",
     "ebooklib>=0.21",
@@ -23,11 +24,14 @@ dependencies = [
     "langchain-unstructured[local]>=1.0.1",
     "langgraph>=1.2.24",
     "langsmith>=0.15.1",
+    "psycopg2>=2.9.13",
     "psycopg[binary]>=3.3.10",
+    "pymupdf>=2.2",
     "pypandoc>=1.17",
     "python-dotenv>=1.2.4",
     "qdrant-client>=1.15.1",
     "rank-bm25>=0.2.2",
+    "supabase>=2.34.1",
     "unstructured-inference>=1.6.17",
     "unstructured[epub,local-inference,pdf]>=0.27.37",
     "uvicorn[standard]>=0.54.0",

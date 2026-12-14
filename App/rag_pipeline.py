@@ -6,7 +6,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI,GoogleGenerativeAIEmbe
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
 from langchain_community.retrievers import BM25Retriever
-from langchain_community.document_loaders import UnstructuredPDFLoader
+from langchain_community.document_loaders import PyPDFLoader
 from langchain_classic.retrievers.ensemble import EnsembleRetriever
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.documents import Document
@@ -28,7 +28,7 @@ class Rag():
     def __init__(self):
         self.dbPath   = BASE_DIR / "qdRant"
         self.embedding_model = GoogleGenerativeAIEmbeddings(model=os.getenv("EMBEDDING_MODEL"))
-        self.Client = QdrantClient(path=str(self.dbPath))
+        self.Client = QdrantClient(url=os.getenv("QDRANT_CLUSTER_URL"),api_key=os.getenv("QDRANT_API_KEY"))
 
         self.prompt = ChatPromptTemplate.from_messages([
             ("system", """You answer questions about this document: {source}
@@ -58,11 +58,11 @@ class Rag():
 
     def get_chunks(self,filepath):
 
-        MAX_CHUNK_SIZE = 1500
-        MIN_CHUNK_SIZE = 400
+        MAX_CHUNK_SIZE = 800
+        MIN_CHUNK_SIZE = 300
 
         splitter = RecursiveCharacterTextSplitter(
-                    chunk_size=1000,
+                    chunk_size=800,
                     chunk_overlap=200,
                     separators=[
                         "\n* * *\n", "\n***\n", "\n\n\n", 
@@ -85,15 +85,24 @@ class Rag():
             min_chunk_size=MIN_CHUNK_SIZE,
         )
 
-        pdfLoader = UnstructuredPDFLoader(file_path = str(filepath))
+        pdfLoader = PyPDFLoader(
+            file_path = str(filepath)
+            )
         file = pdfLoader.load()
+        source = Path(filepath).stem
+        docs = []
 
-        text = file[0].page_content
+        for p in file:
+            text = re.sub(r"(\w)-\s*\n\s*(\w)", r"\1\2", p.page_content)
+            text = re.sub(r"[ \t]+", " ", text).strip()
+            if len(text) < 50:          
+                continue
+            docs.append(Document(
+                page_content=text,
+                metadata={"source": source, "page": p.metadata["page"] + 1},
+            ))
 
-
-        document = Document(page_content=text,metadata = {"source":Path(file[0].metadata.get("source")).name})
-
-        chunks = SementicSplitter.split_documents([document])
+        chunks = SementicSplitter.split_documents(docs)
         final_chunks = []
         for c in chunks:
             if len(c.page_content) > MAX_CHUNK_SIZE:
@@ -111,21 +120,20 @@ class Rag():
             self.Client.create_collection(
             collection_name=collection_name,
             vectors_config=VectorParams(size=3072, distance=Distance.COSINE)
-        )
+            )
 
         VectorStore = QdrantVectorStore(
             embedding=self.embedding_model,
             client=self.Client,
             collection_name=collection_name
-            )
+        )
         
         if self.Client.count(collection_name=collection_name, exact=True).count == 0:
             chunks= self.get_chunks(bookpath)
             ids = [i for i in range(len(chunks))]
-            VectorStore.add_documents(chunks, ids=ids)
+            VectorStore.add_documents(chunks, ids=ids,batch_size = 16)
 
         
-
         return VectorStore
 
 
@@ -151,6 +159,7 @@ class Rag():
 
         return {"ids": ids, "documents": documents, "metadatas": metadatas}
 
+
     def get_docs(self,vs,collection_name):
         data = self.get_all(vs.client, collection_name)
         
@@ -166,7 +175,7 @@ class Rag():
 
     def rag(self):
 
-        pdfPath = BASE_DIR / "documents/pdffile.pdf"
+        pdfPath = BASE_DIR / "documents/pap.pdf"
         collection_name = Path(pdfPath).stem
         
 
@@ -206,26 +215,26 @@ class Rag():
                     |RunnablePassthrough.assign(answer=self.prompt|llm)
                     )
 
-        questions = [
-            "What is Attention",    
-            "What BLEU score did the big model get on English-to-French?",      
-            "What value of warmup_steps was used?", 
-            "What is BERT?",
-            # # "Who wins the Battle of Waterloo in this book?",          
-        ]
+        # questions = [
+        #     "How rich is Mr. Bingley?",    
+        #     "What does Darcy say about Elizabeth at the first ball?",      
+        #     "Who is Mr. Collins's patron?",
+        #     "How did Elizabeth's opinion of Darcy change through the book?",
+        #     "What does Mr. Collins say when he proposes?",         
+        # ]
 
-        for q in questions:
+        # for q in questions:
 
-            reply = self.ragchain.invoke(q)
+        #     reply = self.ragchain.invoke(q)
 
-            print(f"question : {q}\nanswer : {reply["answer"].content}\nmetadata : {reply["answer"].usage_metadata}\n")
+        #     print(f"question : {q}\nanswer : {reply["answer"].content}\nmetadata : {reply["answer"].usage_metadata}\n")
 
             
 
     @traceable(name="fastapi_answers")
     def get_answer(self,question):
         answer = self.ragchain.invoke(question)
-        return answer.text
+        return answer["answer"].content
     
 if __name__ == "__main__":
     Rag().run()
