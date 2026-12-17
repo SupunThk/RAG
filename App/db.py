@@ -22,7 +22,7 @@ class Base(DeclarativeBase):
 class SourceDocument(Base):
     __tablename__ = "SourceDocuments"
     id = Column(UUID(as_uuid=True),primary_key=True,default=uuid.uuid4)
-    user_id = Column(String)
+    user_id = Column(UUID(as_uuid=True))
     title = Column(String)
     storage_path = Column(String)
     status = Column(String)

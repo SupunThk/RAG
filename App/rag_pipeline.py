@@ -1,3 +1,4 @@
+from transformers import DPRConfig
 from dotenv import load_dotenv
 import os
 load_dotenv()
@@ -6,7 +7,9 @@ from langchain_google_genai import ChatGoogleGenerativeAI,GoogleGenerativeAIEmbe
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
 from langchain_community.retrievers import BM25Retriever
-from langchain_community.document_loaders import PyPDFLoader
+from qdrant_client import models
+import pymupdf
+import pymupdf4llm
 from langchain_classic.retrievers.ensemble import EnsembleRetriever
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.documents import Document
@@ -16,19 +19,20 @@ from langchain_experimental.text_splitter import SemanticChunker
 from langsmith import traceable
 from qdrant_client.models import VectorParams, Distance
 from pathlib import Path
-
+import uuid
+from qdrant_client import models
 import re
 BASE_DIR = Path(__file__).resolve().parent
 
+COLLECTION_NAME = "RAG_CHUNKS"
 
 os.environ["LANGSMITH_TRACING"] = "true"
 
-@traceable(name="Rag")
 class Rag():
     def __init__(self):
-        self.dbPath   = BASE_DIR / "qdRant"
-        self.embedding_model = GoogleGenerativeAIEmbeddings(model=os.getenv("EMBEDDING_MODEL"))
+        self.embedding_model = GoogleGenerativeAIEmbeddings(model=os.getenv("EMBEDDING_MODEL"),google_api_key=os.getenv("GEMINI_API_KEY"))
         self.Client = QdrantClient(url=os.getenv("QDRANT_CLUSTER_URL"),api_key=os.getenv("QDRANT_API_KEY"))
+
 
         self.prompt = ChatPromptTemplate.from_messages([
             ("system", """You answer questions about this document: {source}
@@ -52,11 +56,14 @@ class Rag():
 
             Question: {question}"""),
             ])
-    
-    def run(self):
-        self.rag()
 
-    def get_chunks(self,filepath):
+        self.llm = ChatGoogleGenerativeAI(
+                        model = os.getenv("CHAT_MODEL"),
+                        api_key = os.getenv("GEMINI_API_KEY"),
+                        thinking_budget=100
+                    )
+
+    def get_chunks(self,data,user_id:uuid.UUID|str,doc_id:uuid.UUID|str,filename = "filename")->list[Document]:
 
         MAX_CHUNK_SIZE = 800
         MIN_CHUNK_SIZE = 300
@@ -85,65 +92,115 @@ class Rag():
             min_chunk_size=MIN_CHUNK_SIZE,
         )
 
-        pdfLoader = PyPDFLoader(
-            file_path = str(filepath)
+        with pymupdf.open(stream=data,filetype="pdf") as pdf_doc:
+            pages = pymupdf4llm.to_markdown(pdf_doc, page_chunks=True)
+
+        docs = [
+            Document(
+                page_content=page.get("text",""),
+                metadata={
+                    "source": filename,
+                    "page": page["metadata"].get("page"),
+                    "user_id":str(user_id),
+                    "doc_id":str(doc_id)
+                },
             )
-        file = pdfLoader.load()
-        source = Path(filepath).stem
-        docs = []
+            for page in pages
+        ]
 
-        for p in file:
-            text = re.sub(r"(\w)-\s*\n\s*(\w)", r"\1\2", p.page_content)
-            text = re.sub(r"[ \t]+", " ", text).strip()
-            if len(text) < 50:          
-                continue
-            docs.append(Document(
-                page_content=text,
-                metadata={"source": source, "page": p.metadata["page"] + 1},
-            ))
-
-        chunks = SementicSplitter.split_documents(docs)
-        final_chunks = []
-        for c in chunks:
-            if len(c.page_content) > MAX_CHUNK_SIZE:
-                final_chunks.extend(splitter.split_documents([c]))
-            else:
-                final_chunks.append(c)
+        #chunks = SementicSplitter.split_documents(docs)
+        # final_chunks =[]
+        final_chunks = splitter.split_documents(docs)
+        # for c in chunks:
+        #     if len(c.page_content) > MAX_CHUNK_SIZE:
+        #         final_chunks.extend(splitter.split_documents([c]))
+        #     else:
+        #         final_chunks.append(c)
 
         return final_chunks
         
 
-    def create_kb(self,collection_name : str,bookpath :str):
+    async def create_kb(self,chunks):
 
-        
-        if not self.Client.collection_exists(collection_name):
-            self.Client.create_collection(
-            collection_name=collection_name,
-            vectors_config=VectorParams(size=3072, distance=Distance.COSINE)
-            )
 
         VectorStore = QdrantVectorStore(
             embedding=self.embedding_model,
             client=self.Client,
-            collection_name=collection_name
+            collection_name=COLLECTION_NAME
         )
-        
-        if self.Client.count(collection_name=collection_name, exact=True).count == 0:
-            chunks= self.get_chunks(bookpath)
-            ids = [i for i in range(len(chunks))]
-            VectorStore.add_documents(chunks, ids=ids,batch_size = 16)
 
+        ids = [str(uuid.uuid4()) for _ in chunks]
+        await VectorStore.aadd_documents(chunks, ids=ids, batch_size=16)
         
         return VectorStore
 
+    def _build_qdrant_filter(self, user_id, doc_id=None) -> models.Filter:
+        must_conditions = [
+            models.FieldCondition(
+                key="metadata.user_id",
+                match=models.MatchValue(value=str(user_id)),
+            )
+        ]
+        if doc_id is not None:
+            if isinstance(doc_id, list):
+                must_conditions.append(
+                    models.FieldCondition(
+                        key="metadata.doc_id",
+                        match=models.MatchAny(any=[str(d) for d in doc_id]),
+                    )
+                )
+            else:
+                must_conditions.append(
+                    models.FieldCondition(
+                        key="metadata.doc_id",
+                        match=models.MatchValue(value=str(doc_id)),
+                    )
+                )
+        return models.Filter(must=must_conditions)
 
-    def get_all(self,client, collection_name):
+
+
+    def get_docs(
+        self,
+        user_id: uuid.UUID | str,
+        doc_id: uuid.UUID | str | list[uuid.UUID | str] | None = None,
+    ):
+
+        if isinstance(doc_id, list) and not doc_id:
+            return {"ids": [], "documents": [], "metadatas": []}
+
+        must_conditions = [
+            models.FieldCondition(
+                key="metadata.user_id",
+                match=models.MatchValue(value=str(user_id)),
+            )
+        ]
+
+        if doc_id is not None:
+            if isinstance(doc_id, list):
+                must_conditions.append(
+                    models.FieldCondition(
+                        key="metadata.doc_id",  # Use "metadata.document_id" if you renamed it in get_chunks
+                        match=models.MatchAny(any=[str(d) for d in doc_id]),
+                    )
+                )
+            else:
+                must_conditions.append(
+                    models.FieldCondition(
+                        key="metadata.doc_id",
+                        match=models.MatchValue(value=str(doc_id)),
+                    )
+                )
+
+        scroll_filter = models.Filter(must=must_conditions)
+
         documents, metadatas, ids = [], [], []
         offset = None
 
         while True:
-            points, offset = client.scroll(
-                collection_name=collection_name,
+            points, offset = self.Client.scroll(
+                collection_name=COLLECTION_NAME,
+                scroll_filter=scroll_filter,
                 limit=256,
                 offset=offset,
                 with_payload=True,
@@ -154,48 +211,41 @@ class Rag():
                 documents.append(p.payload.get("page_content"))
                 metadatas.append(p.payload.get("metadata", {}))
 
-            if offset is None:   # no more pages
+            if offset is None: 
                 break
 
         return {"ids": ids, "documents": documents, "metadatas": metadatas}
-
-
-    def get_docs(self,vs,collection_name):
-        data = self.get_all(vs.client, collection_name)
-        
-        docs = [
-        Document(page_content=t, metadata=m, id=i)
-        for i, t, m in zip(data["ids"], data["documents"], data["metadatas"])]
-        if not docs:
-            raise RuntimeError(f"Qdrant collection '{collection_name}' is empty; ingestion did not store any chunks.")
-        
-        return docs
+    
 
     @traceable(name = "callMe")
+    async def create_ragchain(self,vectorStore,user_id,doc_id=None):
+        qdrantFIlter = self._build_qdrant_filter(user_id, doc_id=[doc_id])
 
-    def rag(self):
-
-        pdfPath = BASE_DIR / "documents/pap.pdf"
-        collection_name = Path(pdfPath).stem
-        
-
-        vs = self.create_kb(collection_name,str(pdfPath))
-        vcRetriever = vs.as_retriever(search_type="similarity", search_kwargs={"k": 5})
+        vcRetriever = vectorStore.as_retriever(search_type="similarity", search_kwargs={"k": 5,"filter":qdrantFIlter})
 
         def tokenize(text: str) -> list[str]:
             return re.findall(r"\w+", text.lower())
         
-        docs = self.get_docs(vs,collection_name)
+        raw_docs =self.get_docs(user_id, doc_id)
 
-        bm25Retriever = BM25Retriever.from_documents(documents=docs,k=5,preprocess_func=tokenize)
+        lc_docs = [
+            Document(page_content=text, metadata=meta)
+            for text, meta in zip(raw_docs["documents"], raw_docs["metadatas"])
+            if text
+        ]
 
-        ensembleRetriever = EnsembleRetriever(retrievers=[vcRetriever,bm25Retriever],weights=[0.5,0.5])
-
-        llm = ChatGoogleGenerativeAI(
-                model = os.getenv("CHAT_MODEL"),
-                api_key = os.getenv("GEMINI_API_KEY"),
-                thinking_budget=100
+        if lc_docs:
+            bm25Retriever = BM25Retriever.from_documents(
+                documents=lc_docs, k=5, preprocess_func=tokenize
             )
+            retriever = EnsembleRetriever(
+                retrievers=[vcRetriever, bm25Retriever], weights=[0.5, 0.5]
+            )
+        else:
+            retriever = vcRetriever
+
+
+
 
         def format_docs(docs):
             return "\n\n".join(
@@ -207,35 +257,25 @@ class Rag():
             names = [os.path.basename(d.metadata.get("source", "unknown")) for d in docs]
             return ", ".join(dict.fromkeys(names))
 
-        self.ragchain = ({"docs":ensembleRetriever,"question":RunnablePassthrough()}
+        self.ragchain = ({"docs":retriever,"question":RunnablePassthrough()}
                     |RunnablePassthrough.assign(
                         context=lambda x: format_docs(x["docs"]),
                         source=lambda x: get_sources(x["docs"]),
                     )
-                    |RunnablePassthrough.assign(answer=self.prompt|llm)
+                    |RunnablePassthrough.assign(answer=self.prompt|self.llm)
                     )
 
-        # questions = [
-        #     "How rich is Mr. Bingley?",    
-        #     "What does Darcy say about Elizabeth at the first ball?",      
-        #     "Who is Mr. Collins's patron?",
-        #     "How did Elizabeth's opinion of Darcy change through the book?",
-        #     "What does Mr. Collins say when he proposes?",         
-        # ]
-
-        # for q in questions:
-
-        #     reply = self.ragchain.invoke(q)
-
-        #     print(f"question : {q}\nanswer : {reply["answer"].content}\nmetadata : {reply["answer"].usage_metadata}\n")
-
-            
+        return self.ragchain
 
     @traceable(name="fastapi_answers")
-    def get_answer(self,question):
-        answer = self.ragchain.invoke(question)
-        return answer["answer"].content
-    
-if __name__ == "__main__":
-    Rag().run()
+    async def get_answer(self, ragchain, question: str):
+        answer = await ragchain.ainvoke(question)
+        content=  answer["answer"].content
+        if isinstance(content, list):
+            return "".join(
+                block.get("text", "")
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+        return content
 

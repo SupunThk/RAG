@@ -1,7 +1,9 @@
 from pathlib import Path
+import io
 
 from dotenv import load_dotenv
-from langchain_community.document_loaders import PyPDFLoader
+import pymupdf
+import pymupdf4llm
 
 
 load_dotenv()
@@ -9,10 +11,14 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 PDF_PATH = BASE_DIR / "documents" / "pap.pdf"
 
-loader = PyPDFLoader(str(PDF_PATH))
+with open(PDF_PATH,"rb") as f:
+    pdf_bytes = f.read()
 
-file = loader.load()
+pdf_stream = io.BytesIO(pdf_bytes)
 
-print(f"len file : {len(file)}")
-print(f"len file : {file[0]}")
+with pymupdf.open(stream= pdf_stream,filetype="pdf") as file:
+    pages = pymupdf4llm.to_markdown(file, page_chunks=True)
+
+for page in pages:
+    print(page.get("text",""))
 
